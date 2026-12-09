@@ -1,93 +1,70 @@
-# ============================================================
-# MikroTik RouterOS 7 — Xray container + domain-based routing
-# ============================================================
-# Xray = тупой туннель, получает только IP через dst-nat.
-# Домены резолвятся на MikroTik, IP попадают в address-list.
-#
-# Правь: LAN_SUBNET, PROXY_LINKS, домены в секции DNS
-# ============================================================
+# MikroTik hAP ac3 (RouterOS 7, arm) - xray container, domain-based routing
+# LAN = 192.168.88.0/24, router = 192.168.88.1 - change if yours differ.
+# Paste block by block into the terminal.
 
-# --- 1. Переменные (подставь свои) ---
-:local lanSubnet "192.168.88.0/24"
+# --- 0. Remove rules from the old (broken) setup, if they were added ---
+/ip/route remove [find comment="xray-route"]
+/ip/firewall/nat remove [find comment~"xray"]
+/ip/firewall/mangle remove [find comment~"xray"]
 
-# --- 2. Veth + Bridge для контейнера ---
-/interface/veth
-add name=veth-xray address=172.17.0.2/24 gateway=172.17.0.1
+# --- 1. Container package + device-mode (once) ---
+# Upload container-<your ROS version>-arm.npk (from "Extra packages" for your version) to Files, then:
+#   /system/reboot
+# Then:
+#   /system/device-mode/update container=yes
+# and within 5 minutes press the reset/mode button on the router (or power-cycle it).
 
-/interface/bridge
-add name=br-xray
+# --- 2. Container network ---
+/interface/veth add name=veth-xray address=172.17.0.2/24 gateway=172.17.0.1
+/interface/bridge add name=br-xray
+/interface/bridge/port add bridge=br-xray interface=veth-xray
+/ip/address add address=172.17.0.1/24 interface=br-xray
+# so the container can reach the router's DNS (default config drops input from non-LAN)
+/interface/list/member add list=LAN interface=br-xray
+/ip/firewall/nat add chain=srcnat src-address=172.17.0.0/24 out-interface-list=WAN action=masquerade comment="xray-nat"
+/ip/dns set allow-remote-requests=yes
 
-/interface/bridge/port
-add bridge=br-xray interface=veth-xray
+# --- 3. Container ---
+# In the link, every "?" must be written as "\?" or the RouterOS terminal eats it.
+/container/config set registry-url=https://ghcr.io tmpdir=tmp
+/container/envs add name=xray key=PROXY_LINKS value="vless://UUID@HOST:443\?security=tls&type=grpc&serviceName=grpc&fp=chrome&alpn=h2#my-server"
+/container add remote-image=testdomaintestdomain/xray-mikrotik:latest interface=veth-xray root-dir=xray envlist=xray dns=172.17.0.1 start-on-boot=yes logging=yes
+# wait until /container print shows status=stopped (image extracted), then:
+/container start [find root-dir=xray]
 
-/ip/address
-add address=172.17.0.1/24 interface=br-xray
-
-# NAT для контейнера (чтобы xray мог ходить в интернет)
-/ip/firewall/nat
-add chain=srcnat src-address=172.17.0.0/24 action=masquerade comment="xray-container-nat"
-
-# --- 3. Контейнер (после загрузки .tar на disk1/) ---
-# Envs — сюда кидаешь ссылки
-/container/envs
-add name=xray-env key=PROXY_LINKS value="vless://UUID@SERVER:443?security=reality&type=tcp&sni=example.com&fp=chrome&pbk=KEY&sid=SID&flow=xtls-rprx-vision#my-server"
-add name=xray-env key=LISTEN_PORT value="12345"
-
-/container
-add file=disk1/xray-mikrotik.tar interface=veth-xray \
-    envlist=xray-env root-dir=disk1/xray hostname=xray logging=yes
-
-# Запуск: /container start 0
-
-# --- 4. DNS static — домены через прокси ---
-# Каждый домен резолвится через 8.8.8.8 и IP попадает в address-list "via-proxy"
-# timeout=1h — IP живёт час, потом перерезолвится
+# --- 4. Domains -> address-list via-proxy ---
 /ip/dns/static
+add name=youtube.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=googlevideo.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=ytimg.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=ggpht.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=youtu.be match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=instagram.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=cdninstagram.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=x.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=twitter.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=twimg.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=facebook.com match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
+add name=fbcdn.net match-subdomain=yes type=FWD forward-to=8.8.8.8 address-list=via-proxy
 
-# YouTube
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.youtube\\.com" address-list=via-proxy address-list-timeout=1h
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.googlevideo\\.com" address-list=via-proxy address-list-timeout=1h
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.ytimg\\.com" address-list=via-proxy address-list-timeout=1h
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.ggpht\\.com" address-list=via-proxy address-list-timeout=1h
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.youtube-nocookie\\.com" address-list=via-proxy address-list-timeout=1h
+# --- 5. Routing: TCP to via-proxy -> container (no dst-nat on the router!) ---
+/routing/table add name=to-xray fib
+/ip/route add dst-address=0.0.0.0/0 gateway=172.17.0.2 routing-table=to-xray comment="xray"
 
-# Instagram
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.instagram\\.com" address-list=via-proxy address-list-timeout=1h
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.cdninstagram\\.com" address-list=via-proxy address-list-timeout=1h
-
-# Twitter/X
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.twitter\\.com" address-list=via-proxy address-list-timeout=1h
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.twimg\\.com" address-list=via-proxy address-list-timeout=1h
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.x\\.com" address-list=via-proxy address-list-timeout=1h
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.t\\.co" address-list=via-proxy address-list-timeout=1h
-
-# Facebook
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.facebook\\.com" address-list=via-proxy address-list-timeout=1h
-add forward-to=8.8.8.8 type=FWD regexp=".*\\.fbcdn\\.net" address-list=via-proxy address-list-timeout=1h
-
-# Добавляй свои:
-# add forward-to=8.8.8.8 type=FWD regexp=".*\\.example\\.com" address-list=via-proxy address-list-timeout=1h
-
-# --- 5. Mangle — маркируем трафик к via-proxy ---
 /ip/firewall/mangle
-add chain=prerouting dst-address-list=via-proxy src-address=192.168.88.0/24 \
-    action=mark-routing new-routing-mark=to-xray passthrough=no \
-    comment="mark-proxy-traffic"
+add chain=prerouting src-address=192.168.88.0/24 dst-address-list=via-proxy protocol=tcp connection-mark=no-mark action=mark-connection new-connection-mark=xray passthrough=yes comment="xray"
+add chain=prerouting src-address=192.168.88.0/24 connection-mark=xray action=mark-routing new-routing-mark=to-xray passthrough=no comment="xray"
 
-# --- 6. Routing — маркированный трафик идёт в контейнер ---
-/ip/route
-add dst-address=0.0.0.0/0 gateway=172.17.0.2 routing-mark=to-xray distance=1 comment="xray-route"
+# FastTrack skips mangle - exclude marked connections from it
+/ip/firewall/filter set [find action=fasttrack-connection] connection-mark=no-mark
+# QUIC (UDP 443) can't go through the tunnel - reject it so browsers fall back to TCP
+/ip/firewall/filter add chain=forward src-address=192.168.88.0/24 dst-address-list=via-proxy protocol=udp dst-port=443 action=reject reject-with=icmp-port-unreachable place-before=0 comment="xray-noquic"
 
-# --- 7. dst-nat — перенаправляем на порт Xray ---
-/ip/firewall/nat
-add chain=dstnat routing-mark=to-xray protocol=tcp \
-    action=dst-nat to-addresses=172.17.0.2 to-ports=12345 \
-    comment="xray-dstnat-tcp"
-add chain=dstnat routing-mark=to-xray protocol=udp \
-    action=dst-nat to-addresses=172.17.0.2 to-ports=12345 \
-    comment="xray-dstnat-udp"
+# --- 6. Clients must use the router as DNS ---
+/ip/dhcp-server/network set [find] dns-server=192.168.88.1
 
-# --- 8. DHCP — клиенты используют DNS роутера ---
-# (иначе DNS static не сработает)
-/ip/dhcp-server/network
-set [find] dns-server=192.168.88.1
+# --- Checks ---
+# /container print
+# /log print where topics~"container"
+# /ip/firewall/address-list print where list=via-proxy
+# /ip/firewall/mangle print stats where comment="xray"

@@ -310,7 +310,7 @@ cat > "$CONFIG" <<EOCFG
   "log":{"loglevel":"warning"},
   "inbounds":[{
     "tag":"redir","port":$PORT,"protocol":"dokodemo-door",
-    "settings":{"network":"tcp,udp","followRedirect":true},
+    "settings":{"network":"tcp","followRedirect":true},
     "streamSettings":{"sockopt":{"tproxy":"redirect"}}
   }],
   "outbounds":[$OUTBOUND_LIST,{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}]
@@ -320,5 +320,12 @@ EOCFG
 echo "--- generated xray config ---"
 cat "$CONFIG"
 echo ""
+# Router routes marked traffic here; REDIRECT must happen in this netns so xray can read SO_ORIGINAL_DST
+IPT=$(command -v iptables-legacy || command -v iptables)
+IFACE=$(ip route | awk '/^default/{print $5; exit}')
+RULE="PREROUTING -i $IFACE -p tcp -m addrtype ! --dst-type LOCAL -j REDIRECT --to-ports $PORT"
+$IPT -t nat -C $RULE 2>/dev/null || $IPT -t nat -A $RULE
+echo "--- redirect: tcp in on $IFACE -> :$PORT ---"
+
 echo "--- starting xray on :$PORT ($IDX outbound(s)) ---"
 exec /usr/bin/xray run -config "$CONFIG"
