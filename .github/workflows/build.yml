@@ -3,6 +3,7 @@ name: Build Xray MikroTik Image
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -31,6 +32,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Determine version tag
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+            echo "tag=$VER" >> "$GITHUB_OUTPUT"
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+          else
+            VER="v0.1.0-$(printf '%05d' "$GITHUB_RUN_NUMBER")"
+            echo "tag=$VER" >> "$GITHUB_OUTPUT"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Version: $VER"
+
       - name: Build & push to GHCR
         uses: docker/build-push-action@v6
         with:
@@ -38,20 +53,20 @@ jobs:
           platforms: linux/arm/v7
           push: true
           tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:${{ steps.version.outputs.tag }}
+            ${{ steps.version.outputs.is_release == 'true' && format('{0}:latest', env.IMAGE) || '' }}
 
       - name: Export .tar artifact
         run: |
           docker buildx build --platform linux/arm/v7 \
-            -t xray-mikrotik:latest --output type=docker . \
-          && docker save xray-mikrotik:latest -o xray-mikrotik.tar
+            -t xray-mikrotik:${{ steps.version.outputs.tag }} --output type=docker . \
+          && docker save xray-mikrotik:${{ steps.version.outputs.tag }} -o xray-mikrotik.tar
 
       - name: Show size
         run: ls -lh xray-mikrotik.tar
 
       - uses: actions/upload-artifact@v4
         with:
-          name: xray-mikrotik.tar
+          name: xray-mikrotik-${{ steps.version.outputs.tag }}
           path: xray-mikrotik.tar
           retention-days: 90
