@@ -1,0 +1,36 @@
+name: Build Xray MikroTik Image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build ARM image
+        run: |
+          docker buildx build --platform linux/arm/v7 \
+            -t xray-mikrotik:latest --output type=docker . \
+          && docker save xray-mikrotik:latest -o xray-mikrotik.tar
+
+      - name: Show size
+        run: ls -lh xray-mikrotik.tar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xray-mikrotik.tar
+          path: xray-mikrotik.tar
+          retention-days: 90
