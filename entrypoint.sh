@@ -49,6 +49,8 @@ build_stream() {
         mkcp)      network="kcp";;
         h2)        network="http";;
     esac
+    # WebSocket/HTTPUpgrade need HTTP/1.1; alpn=h2 from share links breaks the upgrade
+    case "$network" in ws|httpupgrade) alpn="";; esac
 
     # --- security ---
     local sec_j=""
@@ -297,6 +299,10 @@ while IFS= read -r link; do
         *)              echo "SKIP unknown: ${link:0:40}..." >&2; continue;;
     esac
     [ -z "$OB" ] && continue
+    # mux packs many client connections into one TLS connection; incompatible with vision flow and hysteria
+    if [ "${MUX:-0}" -gt 0 ] && ! echo "$OB" | grep -q -e '"flow"' -e '"protocol":"hysteria"'; then
+        OB="${OB%\}},\"mux\":{\"enabled\":true,\"concurrency\":$MUX}}"
+    fi
     [ -n "$OUTBOUND_LIST" ] && OUTBOUND_LIST="$OUTBOUND_LIST,$OB" || OUTBOUND_LIST="$OB"
     IDX=$((IDX+1))
 done < "$TMPLINKS"
@@ -308,6 +314,7 @@ mkdir -p /etc/xray
 cat > "$CONFIG" <<EOCFG
 {
   "log":{"loglevel":"warning"},
+  "policy":{"levels":{"0":{"connIdle":${CONN_IDLE:-120}}}},
   "inbounds":[{
     "tag":"redir","port":$PORT,"protocol":"dokodemo-door",
     "settings":{"network":"tcp","followRedirect":true},
@@ -328,4 +335,15 @@ $IPT -t nat -C $RULE 2>/dev/null || $IPT -t nat -A $RULE
 echo "--- redirect: tcp in on $IFACE -> :$PORT ---"
 
 echo "--- starting xray on :$PORT ($IDX outbound(s)) ---"
-exec /usr/bin/xray run -config "$CONFIG"
+/usr/bin/xray run -test -config "$CONFIG" >/dev/null || { echo "ERROR: xray rejected the config" >&2; exit 1; }
+
+# restart xray if it dies (e.g. OOM-killed under load) instead of leaving the container stopped
+set +e
+trap 'kill "$PID" 2>/dev/null; exit 0' TERM INT
+while :; do
+    /usr/bin/xray run -config "$CONFIG" &
+    PID=$!
+    wait "$PID"
+    echo "--- xray exited (code $?), restarting in 3s ---" >&2
+    sleep 3
+done
