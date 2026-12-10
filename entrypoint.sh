@@ -15,15 +15,7 @@ CONFIG="/etc/xray/config.json"
 # --- Helpers ---
 
 url_decode() {
-    printf '%s' "$1" | sed \
-        -e 's/%2F/\//g' -e 's/%2f/\//g' \
-        -e 's/%3D/=/g'  -e 's/%3d/=/g' \
-        -e 's/%2B/+/g'  -e 's/%2b/+/g' \
-        -e 's/%20/ /g'  -e 's/%23/#/g' \
-        -e 's/%3A/:/g'  -e 's/%3a/:/g' \
-        -e 's/%40/@/g'  -e 's/%26/\&/g' \
-        -e 's/%3F/?/g'  -e 's/%3f/?/g' \
-        -e 's/%25/%/g'
+    printf '%b' "$(printf '%s' "$1" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"
 }
 
 get_param() {
@@ -41,13 +33,14 @@ build_stream() {
     local network="$1" security="$2" sni="$3" fp="$4" pbk="$5" sid="$6"
     local alpn="$7" path="$8" serviceName="$9"
     shift 9
-    local host="$1" mode="$2" server_addr="$3"
+    local host="$1" mode="$2" server_addr="$3" extra="$4"
 
     case "$network" in
         raw)       network="tcp";;
         splithttp) network="xhttp";;
         mkcp)      network="kcp";;
-        h2)        network="http";;
+        # Xray v26 removed the HTTP/2 transport in favour of XHTTP stream-one
+        h2|http)   network="xhttp"; mode="stream-one";;
     esac
     # WebSocket/HTTPUpgrade need HTTP/1.1; alpn=h2 from share links breaks the upgrade
     case "$network" in ws|httpupgrade) alpn="";; esac
@@ -83,11 +76,6 @@ build_stream() {
             case "$mode" in gun|false) mm="false";; esac
             net_j=",\"grpcSettings\":{\"serviceName\":\"${serviceName:-grpc}\",\"multiMode\":$mm}"
             ;;
-        http)
-            local h2h=""
-            [ -n "$host" ] && h2h="\"host\":[\"$host\"],"
-            net_j=",\"httpSettings\":{${h2h}\"path\":\"${path:-/}\"}"
-            ;;
         httpupgrade)
             local huh=""
             [ -n "$host" ] && huh=",\"host\":\"$host\""
@@ -98,7 +86,9 @@ build_stream() {
             [ -n "$host" ] && xh=",\"host\":\"$host\""
             local xm=""
             [ -n "$mode" ] && xm=",\"mode\":\"$mode\""
-            net_j=",\"xhttpSettings\":{\"path\":\"${path:-/}\"$xh$xm}"
+            local xe=""
+            [ -n "$extra" ] && xe=",\"extra\":$extra"
+            net_j=",\"xhttpSettings\":{\"path\":\"${path:-/}\"$xh$xm$xe}"
             ;;
         kcp)
             local ks=""
@@ -141,7 +131,8 @@ parse_vless() {
     local flow_j=""
     [ -n "$flow" ] && flow_j="\"flow\":\"$flow\","
 
-    local stream=$(build_stream "$network" "$security" "$sni" "$fp" "$pbk" "$sid" "$alpn" "$path" "$spath" "$phost" "$mode" "$host")
+    local extra=$(url_decode "$(get_param "$params" extra)")
+    local stream=$(build_stream "$network" "$security" "$sni" "$fp" "$pbk" "$sid" "$alpn" "$path" "$spath" "$phost" "$mode" "$host" "$extra")
 
     printf '{"tag":"%s","protocol":"vless","settings":{"vnext":[{"address":"%s","port":%s,"users":[{%s"id":"%s","encryption":"none"}]}]},%s}' \
         "$jtag" "$host" "$port" "$flow_j" "$uuid" "$stream"
@@ -229,7 +220,8 @@ parse_trojan() {
     [ -z "$network" ] && network="tcp"
     [ -z "$tag" ] && tag="proxy-$IDX"
 
-    local stream=$(build_stream "$network" "$security" "$sni" "$fp" "" "" "$alpn" "$path" "$spath" "$phost" "$mode" "$host")
+    local extra=$(url_decode "$(get_param "$params" extra)")
+    local stream=$(build_stream "$network" "$security" "$sni" "$fp" "" "" "$alpn" "$path" "$spath" "$phost" "$mode" "$host" "$extra")
 
     printf '{"tag":"%s","protocol":"trojan","settings":{"servers":[{"address":"%s","port":%s,"password":"%s"}]},%s}' \
         "$(json_escape "$tag")" "$host" "$port" "$(json_escape "$password")" "$stream"
@@ -267,7 +259,7 @@ parse_hy2() {
     # Salamander obfuscation goes in finalmask/udpmasks (Xray v26+)
     local obfs_j=""
     if [ "$obfs" = "salamander" ] && [ -n "$obfs_pw" ]; then
-        obfs_j=",\"finalmask\":{\"udpmasks\":{\"type\":\"salamander\",\"password\":\"$(json_escape "$obfs_pw")\"}}"
+        obfs_j=",\"finalmask\":{\"udp\":[{\"type\":\"salamander\",\"settings\":{\"password\":\"$(json_escape "$obfs_pw")\"}}]}"
     fi
 
     printf '{"tag":"%s","protocol":"hysteria","settings":{"version":2,"address":"%s","port":%s},"streamSettings":{"network":"hysteria","hysteriaSettings":{"version":2,"auth":"%s"},"security":"tls","tlsSettings":{"serverName":"%s",%s"allowInsecure":%s}%s}}' \
