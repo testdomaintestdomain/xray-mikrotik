@@ -4,266 +4,275 @@ set -e
 PORT="${LISTEN_PORT:-12345}"
 CONFIG="/etc/xray/config.json"
 
-# =========================================================
-# Supported protocols: VLESS, VMess, Shadowsocks (inc 2022),
-#   Trojan, Hysteria2 (hy2://, hysteria2://)
-# Supported transports: tcp/raw, ws, grpc, h2/http,
-#   httpupgrade, xhttp/splithttp, kcp/mkcp, hysteria
-# Supported security: none, tls, reality
-# =========================================================
+# Share-link schemes: vless, vmess (base64 JSON and URI), trojan, ss (SIP002/SIP022/legacy),
+# hysteria2/hy2, socks/socks5, wireguard/wg. Param names follow libXray, 3x-ui and v2rayN;
+# JSON field names follow Xray-core v26 infra/conf.
 
-# --- Helpers ---
+# --- JSON / URL helpers (all return 0: they run inside $(...) under set -e) ---
 
-url_decode() {
-    printf '%b' "$(printf '%s' "$1" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"
+url_decode() { printf '%b' "$(printf '%s' "$1" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"; }
+get_param()  { printf '%s' "$1" | tr '&' '\n' | grep "^${2}=" | head -1 | cut -d= -f2-; }
+qp()         { url_decode "$(get_param "$1" "$2")"; }
+js()         { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+opt()        { [ -z "$2" ] || printf ',"%s":%s' "$1" "$(js "$2")"; }
+optnum()     { case "$2" in ''|*[!0-9]*) ;; *) printf ',"%s":%s' "$1" "$2";; esac; }
+jlist()      { printf '[%s]' "$(printf '%s' "$1" | tr ',' '\n' | sed 's/\\/\\\\/g; s/"/\\"/g; s/.*/"&"/' | paste -sd, -)"; }
+optlist()    { [ -z "$2" ] || printf ',"%s":%s' "$1" "$(jlist "$2")"; }
+is_port()    { case "$1" in ''|*[!0-9]*) return 1;; esac; }
+
+# base64 that tolerates URL-safe alphabet and missing padding (3x-ui emits RawURLEncoding)
+b64d() {
+    local s
+    s=$(printf '%s' "$1" | tr '_-' '/+')
+    case $(( ${#s} % 4 )) in 2) s="$s==";; 3) s="$s=";; esac
+    printf '%s' "$s" | base64 -d 2>/dev/null || true
 }
 
-get_param() {
-    printf '%s' "$1" | tr '&' '\n' | grep "^${2}=" | head -1 | cut -d= -f2-
+# vmess JSON field (string or number); "\/" unescaped
+jget() { printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" | head -1 | sed 's#\\/#/#g'; }
+
+# scheme://userinfo@host:port?query#tag -> U_USER U_HOST U_PORT U_QUERY U_TAG (IPv6 [..] aware)
+parse_url() {
+    local b="${1#*://}"
+    U_TAG=""; U_QUERY=""; U_USER=""
+    case "$b" in *'#'*) U_TAG=$(url_decode "${b#*#}"); b="${b%%#*}";; esac
+    case "$b" in *'?'*) U_QUERY="${b#*\?}"; b="${b%%\?*}";; esac
+    case "$b" in *@*) U_USER="${b%@*}"; b="${b##*@}";; esac
+    b="${b%/}"
+    case "$b" in
+        \[*) U_HOST="${b%%]*}"; U_HOST="${U_HOST#[}"; U_PORT="${b##*]:}";;
+        *)   U_HOST="${b%:*}"; U_PORT="${b##*:}";;
+    esac
 }
 
-json_escape() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+load_query() {
+    local q="$1"
+    Q_TYPE=$(get_param "$q" type);        Q_SEC=$(get_param "$q" security)
+    Q_SNI=$(qp "$q" sni);                 Q_FP=$(get_param "$q" fp)
+    Q_PBK=$(qp "$q" pbk);                 Q_SID=$(get_param "$q" sid)
+    Q_SPX=$(qp "$q" spx);                 Q_PQV=$(qp "$q" pqv)
+    Q_ALPN=$(qp "$q" alpn);               Q_PATH=$(qp "$q" path)
+    Q_HOST=$(qp "$q" host);               Q_SVC=$(qp "$q" serviceName)
+    Q_MODE=$(get_param "$q" mode);        Q_EXTRA=$(qp "$q" extra)
+    Q_HEADER=$(get_param "$q" headerType); Q_SEED=$(qp "$q" seed)
+    Q_AUTH=$(qp "$q" authority);          Q_ECH=$(qp "$q" ech)
+    Q_PCS=$(qp "$q" pcs);                 Q_VCN=$(qp "$q" vcn)
+    Q_CS=$(qp "$q" cs);                   Q_FM=$(qp "$q" fm)
+    Q_MTU=$(get_param "$q" mtu);          Q_TTI=$(get_param "$q" tti)
 }
 
-# --- Transport + Security → streamSettings JSON ---
-# $1=network $2=security $3=sni $4=fp $5=pbk $6=sid
-# $7=alpn $8=path $9=serviceName $10=host $11=mode $12=server_addr
+reset_query() {
+    Q_TYPE=; Q_SEC=; Q_SNI=; Q_FP=; Q_PBK=; Q_SID=; Q_SPX=; Q_PQV=; Q_ALPN=; Q_PATH=; Q_HOST=; Q_SVC=
+    Q_MODE=; Q_EXTRA=; Q_HEADER=; Q_SEED=; Q_AUTH=; Q_ECH=; Q_PCS=; Q_VCN=; Q_CS=; Q_FM=; Q_MTU=; Q_TTI=
+}
+
+# insecure/allowInsecure were removed from Xray v26 TLS; a link relying on them can't verify the server
+check_insecure() {
+    case "$(get_param "$1" insecure)$(get_param "$1" allowInsecure)" in
+        *1*|*true*) echo "SKIP $2: insecure=1 is not supported by Xray v26 (use pcs=<cert sha256> in the link)" >&2; return 1;;
+    esac
+}
+
+# --- streamSettings from Q_* (SERVER = outbound address, for SNI fallback) ---
+
+tls_block() {
+    printf ',"security":"tls","tlsSettings":{"serverName":%s' "$(js "$1")"
+    [ -z "$Q_FP" ] || printf ',"fingerprint":%s' "$(js "$Q_FP")"
+    optlist alpn "$Q_ALPN"
+    opt pinnedPeerCertSha256 "$Q_PCS"
+    opt verifyPeerCertByName "$Q_VCN"
+    opt echConfigList "$Q_ECH"
+    opt cipherSuites "$Q_CS"
+    printf '}'
+}
+
 build_stream() {
-    local network="$1" security="$2" sni="$3" fp="$4" pbk="$5" sid="$6"
-    local alpn="$7" path="$8" serviceName="$9"
-    shift 9
-    local host="$1" mode="$2" server_addr="$3" extra="$4"
-
-    case "$network" in
-        raw)       network="tcp";;
-        splithttp) network="xhttp";;
-        mkcp)      network="kcp";;
-        # Xray v26 removed the HTTP/2 transport in favour of XHTTP stream-one
-        h2|http)   network="xhttp"; mode="stream-one";;
+    local net="${Q_TYPE:-raw}" mode="$Q_MODE" sni="$Q_SNI" sec="" tr="" fm=""
+    case "$net" in
+        tcp) net=raw;; splithttp) net=xhttp;; mkcp) net=kcp;; websocket) net=ws;;
+        # Xray v26 removed the HTTP/2 transport; its official replacement is XHTTP stream-one
+        h2|http) net=xhttp; mode=stream-one;;
     esac
-    # WebSocket/HTTPUpgrade need HTTP/1.1; alpn=h2 from share links breaks the upgrade
-    case "$network" in ws|httpupgrade) alpn="";; esac
+    [ -n "$sni" ] || case "$net" in ws|httpupgrade) sni="$Q_HOST";; esac
+    [ -n "$sni" ] || sni="$SERVER"
+    [ -n "$Q_FP" ] || Q_FP=chrome
 
-    # --- security ---
-    local sec_j=""
-    case "$security" in
+    case "$Q_SEC" in
         reality)
-            sec_j="\"security\":\"reality\",\"realitySettings\":{\"serverName\":\"${sni:-$server_addr}\",\"fingerprint\":\"${fp:-chrome}\",\"publicKey\":\"$pbk\",\"shortId\":\"${sid:-}\"}"
-            ;;
-        tls)
-            local alpn_j=""
-            [ -n "$alpn" ] && alpn_j="\"alpn\":[\"$(echo "$alpn" | sed 's/,/","/g')\"],"
-            sec_j="\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"${sni:-$server_addr}\",\"fingerprint\":\"${fp:-chrome}\",${alpn_j}\"allowInsecure\":false}"
-            ;;
-        *)
-            sec_j="\"security\":\"none\""
-            ;;
+            sec=$(printf ',"security":"reality","realitySettings":{"serverName":%s,"fingerprint":%s,"publicKey":%s%s%s%s}' \
+                "$(js "$sni")" "$(js "$Q_FP")" "$(js "$Q_PBK")" "$(opt shortId "$Q_SID")" "$(opt spiderX "$Q_SPX")" "$(opt mldsa65Verify "$Q_PQV")");;
+        tls|xtls) sec=$(tls_block "$sni");;
     esac
 
-    # --- transport ---
-    local net_j=""
-    case "$network" in
-        tcp)
-            ;;
-        ws)
-            local ws_h=""
-            [ -n "$host" ] && ws_h=",\"headers\":{\"Host\":\"$host\"}"
-            net_j=",\"wsSettings\":{\"path\":\"${path:-/}\"$ws_h}"
-            ;;
+    case "$net" in
+        raw)
+            if [ "$Q_HEADER" = http ]; then
+                tr=$(printf ',"rawSettings":{"header":{"type":"http","request":{"path":%s%s}}}' \
+                    "$(jlist "${Q_PATH:-/}")" "$([ -z "$Q_HOST" ] || printf ',"headers":{"Host":%s}' "$(jlist "$Q_HOST")")")
+            fi;;
+        ws)          tr=$(printf ',"wsSettings":{"path":%s%s}' "$(js "${Q_PATH:-/}")" "$(opt host "$Q_HOST")");;
+        httpupgrade) tr=$(printf ',"httpupgradeSettings":{"path":%s%s}' "$(js "${Q_PATH:-/}")" "$(opt host "$Q_HOST")");;
         grpc)
-            local mm="true"
-            case "$mode" in gun|false) mm="false";; esac
-            net_j=",\"grpcSettings\":{\"serviceName\":\"${serviceName:-grpc}\",\"multiMode\":$mm}"
-            ;;
-        httpupgrade)
-            local huh=""
-            [ -n "$host" ] && huh=",\"host\":\"$host\""
-            net_j=",\"httpupgradeSettings\":{\"path\":\"${path:-/}\"$huh}"
-            ;;
+            local mm=false; [ "$mode" = multi ] && mm=true
+            tr=$(printf ',"grpcSettings":{"serviceName":%s,"multiMode":%s%s}' "$(js "$Q_SVC")" "$mm" "$(opt authority "$Q_AUTH")");;
         xhttp)
-            local xh=""
-            [ -n "$host" ] && xh=",\"host\":\"$host\""
-            local xm=""
-            [ -n "$mode" ] && xm=",\"mode\":\"$mode\""
-            local xe=""
-            [ -n "$extra" ] && xe=",\"extra\":$extra"
-            net_j=",\"xhttpSettings\":{\"path\":\"${path:-/}\"$xh$xm$xe}"
-            ;;
+            tr=$(printf ',"xhttpSettings":{"path":%s%s%s%s}' "$(js "${Q_PATH:-/}")" "$(opt host "$Q_HOST")" "$(opt mode "$mode")" "${Q_EXTRA:+,\"extra\":$Q_EXTRA}");;
         kcp)
-            local ks=""
-            [ -n "$path" ] && ks=",\"seed\":\"$path\""
-            local kh=""
-            [ -n "$host" ] && kh=",\"header\":{\"type\":\"$host\"}"
-            net_j=",\"kcpSettings\":{\"uplinkCapacity\":12,\"downlinkCapacity\":100$ks$kh}"
-            ;;
+            tr=$(printf ',"kcpSettings":{"uplinkCapacity":12,"downlinkCapacity":100%s%s}' "$(optnum mtu "$Q_MTU")" "$(optnum tti "$Q_TTI")")
+            # v26 moved mKCP seed/header obfuscation into finalmask (same layout as v2rayN)
+            local masks='{"type":"mkcp-legacy"}' hdr=""
+            [ -z "$Q_SEED" ] || masks=$(printf '{"type":"mkcp-legacy","settings":{"value":%s}}' "$(js "$Q_SEED")")
+            case "$Q_HEADER" in srtp|utp|dtls|wireguard|dns) hdr="$Q_HEADER";; wechat-video) hdr=wechat;; esac
+            [ -z "$hdr" ] || masks="$masks,{\"type\":\"mkcp-legacy\",\"settings\":{\"header\":\"$hdr\"}}"
+            fm=",\"finalmask\":{\"udp\":[$masks]}";;
     esac
+    [ -z "$Q_FM" ] || fm=",\"finalmask\":$Q_FM"
 
-    printf '"streamSettings":{"network":"%s",%s%s}' "$network" "$sec_j" "$net_j"
+    printf '"streamSettings":{"network":"%s"%s%s%s}' "$net" "$sec" "$tr" "$fm"
 }
 
-# --- Protocol parsers ---
+# --- Protocol parsers: print one outbound JSON, or return 1 with a reason on stderr ---
 
 parse_vless() {
-    local body="${1#vless://}"
-    local tag="$(url_decode "${body##*#}")"; body="${body%%#*}"
-    local userhost="${body%%\?*}"; local params="${body#*\?}"
-    [ "$params" = "$body" ] && params=""
-    local uuid="${userhost%%@*}"
-    local hostport="${userhost#*@}"; local host="${hostport%%:*}"; local port="${hostport##*:}"
-
-    local security=$(get_param "$params" security)
-    local network=$(get_param "$params" type)
-    local sni=$(get_param "$params" sni)
-    local fp=$(get_param "$params" fp)
-    local pbk=$(get_param "$params" pbk)
-    local sid=$(get_param "$params" sid)
-    local flow=$(get_param "$params" flow)
-    local spath=$(url_decode "$(get_param "$params" serviceName)")
-    local path=$(url_decode "$(get_param "$params" path)")
-    local alpn=$(get_param "$params" alpn)
-    local phost=$(get_param "$params" host)
-    local mode=$(get_param "$params" mode)
-
-    [ -z "$network" ] && network="tcp"
-    [ -z "$tag" ] && tag="proxy-$IDX"
-    local jtag=$(json_escape "$tag")
-    local flow_j=""
-    [ -n "$flow" ] && flow_j="\"flow\":\"$flow\","
-
-    local extra=$(url_decode "$(get_param "$params" extra)")
-    local stream=$(build_stream "$network" "$security" "$sni" "$fp" "$pbk" "$sid" "$alpn" "$path" "$spath" "$phost" "$mode" "$host" "$extra")
-
-    printf '{"tag":"%s","protocol":"vless","settings":{"vnext":[{"address":"%s","port":%s,"users":[{%s"id":"%s","encryption":"none"}]}]},%s}' \
-        "$jtag" "$host" "$port" "$flow_j" "$uuid" "$stream"
+    parse_url "$1"; load_query "$U_QUERY"; SERVER="$U_HOST"
+    is_port "$U_PORT" || { echo "SKIP vless: bad port '$U_PORT'" >&2; return 1; }
+    local enc flow
+    enc=$(qp "$U_QUERY" encryption); flow=$(get_param "$U_QUERY" flow)
+    printf '{"tag":%s,"protocol":"vless","settings":{"address":%s,"port":%s,"id":%s,"encryption":%s%s},%s}' \
+        "$(js "$TAG")" "$(js "$U_HOST")" "$U_PORT" "$(js "$(url_decode "$U_USER")")" "$(js "${enc:-none}")" "$(opt flow "$flow")" "$(build_stream)"
 }
 
 parse_vmess() {
-    local b64="${1#vmess://}"
-    local json=$(printf '%s' "$b64" | base64 -d 2>/dev/null)
-
-    local host=$(printf '%s' "$json" | sed -n 's/.*"add"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local port=$(printf '%s' "$json" | sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9"]*\).*/\1/p' | tr -d '"')
-    local uuid=$(printf '%s' "$json" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local aid=$(printf '%s' "$json" | sed -n 's/.*"aid"[[:space:]]*:[[:space:]]*\([0-9"]*\).*/\1/p' | tr -d '"')
-    local net=$(printf '%s' "$json" | sed -n 's/.*"net"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local tls=$(printf '%s' "$json" | sed -n 's/.*"tls"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local sni=$(printf '%s' "$json" | sed -n 's/.*"sni"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local path=$(printf '%s' "$json" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local tag=$(printf '%s' "$json" | sed -n 's/.*"ps"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local vhost=$(printf '%s' "$json" | sed -n 's/.*"host"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local alpn=$(printf '%s' "$json" | sed -n 's/.*"alpn"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local fp=$(printf '%s' "$json" | sed -n 's/.*"fp"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    local scy=$(printf '%s' "$json" | sed -n 's/.*"scy"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-
-    [ -z "$aid" ] && aid=0; [ -z "$net" ] && net="tcp"
-    [ -z "$tag" ] && tag="proxy-$IDX"
-    [ -z "$scy" ] && scy="auto"
-    local jtag=$(json_escape "$tag")
-    local security="none"
-    [ "$tls" = "tls" ] && security="tls"
-
-    local stream=$(build_stream "$net" "$security" "$sni" "$fp" "" "" "$alpn" "$path" "" "$vhost" "" "$host")
-
-    printf '{"tag":"%s","protocol":"vmess","settings":{"vnext":[{"address":"%s","port":%s,"users":[{"id":"%s","alterId":%s,"security":"%s"}]}]},%s}' \
-        "$jtag" "$host" "$port" "$uuid" "$aid" "$scy" "$stream"
-}
-
-parse_ss() {
-    local body="${1#ss://}"
-    local tag="$(url_decode "${body##*#}")"; body="${body%%#*}"
-    local method="" password="" host="" port=""
-
-    if printf '%s' "$body" | grep -q '@'; then
-        local userinfo="${body%%@*}"
-        local hostport="${body#*@}"; hostport="${hostport%%\?*}"
-        local decoded=$(printf '%s' "$userinfo" | base64 -d 2>/dev/null || echo "")
-        if [ -z "$decoded" ] || ! printf '%s' "$decoded" | grep -q ':'; then
-            decoded="$userinfo"
-        fi
-        method="${decoded%%:*}"; password="${decoded#*:}"
-        host="${hostport%%:*}"; port="${hostport##*:}"
-    else
-        local hostpart="${body%%\?*}"
-        local decoded=$(printf '%s' "$hostpart" | base64 -d 2>/dev/null)
-        method="${decoded%%:*}"
-        local rest="${decoded#*:}"
-        password="${rest%%@*}"
-        local hostport="${rest#*@}"
-        host="${hostport%%:*}"; port="${hostport##*:}"
-    fi
-
-    [ -z "$tag" ] && tag="proxy-$IDX"
-    printf '{"tag":"%s","protocol":"shadowsocks","settings":{"servers":[{"address":"%s","port":%s,"method":"%s","password":"%s"}]}}' \
-        "$(json_escape "$tag")" "$host" "$port" "$method" "$(json_escape "$password")"
+    local body="${1#vmess://}" scy
+    body="${body%%#*}"
+    case "$body" in
+    *@*)  # AEAD URI form: vmess://uuid@host:port?encryption=auto&type=...
+        parse_url "$1"; load_query "$U_QUERY"; SERVER="$U_HOST"
+        scy=$(get_param "$U_QUERY" encryption)
+        is_port "$U_PORT" || { echo "SKIP vmess: bad port" >&2; return 1; }
+        printf '{"tag":%s,"protocol":"vmess","settings":{"address":%s,"port":%s,"id":%s,"security":%s},%s}' \
+            "$(js "$TAG")" "$(js "$U_HOST")" "$U_PORT" "$(js "$(url_decode "$U_USER")")" "$(js "${scy:-auto}")" "$(build_stream)"
+        return;;
+    esac
+    local j host port id net
+    j=$(b64d "$body")
+    host=$(jget "$j" add); port=$(jget "$j" port); id=$(jget "$j" id)
+    is_port "$port" && [ -n "$host" ] && [ -n "$id" ] || { echo "SKIP vmess: can't decode JSON" >&2; return 1; }
+    [ -n "$TAG_FROM_LINK" ] || TAG=$(jget "$j" ps)
+    [ -n "$TAG" ] || TAG="proxy-$IDX"
+    reset_query; SERVER="$host"
+    net=$(jget "$j" net); Q_TYPE="$net"
+    Q_SEC=$(jget "$j" tls); Q_SNI=$(jget "$j" sni); Q_ALPN=$(jget "$j" alpn); Q_FP=$(jget "$j" fp)
+    Q_HOST=$(jget "$j" host); Q_PATH=$(jget "$j" path); Q_HEADER=$(jget "$j" type)
+    Q_ECH=$(jget "$j" ech); Q_PCS=$(jget "$j" pcs); Q_VCN=$(jget "$j" vcn); Q_AUTH=$(jget "$j" authority)
+    Q_MODE=$(jget "$j" mode)
+    case "$net" in
+        grpc) Q_SVC="$Q_PATH"; [ "$Q_HEADER" = multi ] && Q_MODE=multi;;   # vmess JSON keeps serviceName in "path"
+        kcp|mkcp) Q_SEED="$Q_PATH";;
+    esac
+    scy=$(jget "$j" scy)
+    printf '{"tag":%s,"protocol":"vmess","settings":{"address":%s,"port":%s,"id":%s,"security":%s},%s}' \
+        "$(js "$TAG")" "$(js "$host")" "$port" "$(js "$id")" "$(js "${scy:-auto}")" "$(build_stream)"
 }
 
 parse_trojan() {
-    local body="${1#trojan://}"
-    local tag="$(url_decode "${body##*#}")"; body="${body%%#*}"
-    local passhost="${body%%\?*}"; local params="${body#*\?}"
-    [ "$params" = "$body" ] && params=""
-    local password="${passhost%%@*}"
-    local hostport="${passhost#*@}"; local host="${hostport%%:*}"; local port="${hostport##*:}"
+    parse_url "$1"; load_query "$U_QUERY"; SERVER="$U_HOST"
+    check_insecure "$U_QUERY" trojan || return 1
+    is_port "$U_PORT" || { echo "SKIP trojan: bad port" >&2; return 1; }
+    [ -n "$Q_SEC" ] || Q_SEC=tls
+    printf '{"tag":%s,"protocol":"trojan","settings":{"address":%s,"port":%s,"password":%s},%s}' \
+        "$(js "$TAG")" "$(js "$U_HOST")" "$U_PORT" "$(js "$(url_decode "$U_USER")")" "$(build_stream)"
+}
 
-    local security=$(get_param "$params" security)
-    local network=$(get_param "$params" type)
-    local sni=$(get_param "$params" sni)
-    local fp=$(get_param "$params" fp)
-    local path=$(url_decode "$(get_param "$params" path)")
-    local phost=$(get_param "$params" host)
-    local alpn=$(get_param "$params" alpn)
-    local spath=$(url_decode "$(get_param "$params" serviceName)")
-    local mode=$(get_param "$params" mode)
-
-    [ -z "$security" ] && security="tls"
-    [ -z "$network" ] && network="tcp"
-    [ -z "$tag" ] && tag="proxy-$IDX"
-
-    local extra=$(url_decode "$(get_param "$params" extra)")
-    local stream=$(build_stream "$network" "$security" "$sni" "$fp" "" "" "$alpn" "$path" "$spath" "$phost" "$mode" "$host" "$extra")
-
-    printf '{"tag":"%s","protocol":"trojan","settings":{"servers":[{"address":"%s","port":%s,"password":"%s"}]},%s}' \
-        "$(json_escape "$tag")" "$host" "$port" "$(json_escape "$password")" "$stream"
+parse_ss() {
+    local body="${1#ss://}" method pass dec ui plugin stream=""
+    body="${body%%#*}"
+    case "${body%%\?*}" in
+        *@*) parse_url "$1"
+             ui=$(url_decode "$U_USER")
+             case "$ui" in *:*) dec="$ui";; *) dec=$(b64d "$U_USER");; esac;;   # SIP022 plain or SIP002 base64
+        *)   # legacy: ss://BASE64(method:pass@host:port)#tag
+             dec=$(b64d "${body%%\?*}")
+             parse_url "ss://$dec${1#"ss://${body%%\?*}"}"
+             dec="${dec%@*}";;
+    esac
+    method="${dec%%:*}"; pass="${dec#*:}"
+    [ -n "$method" ] && [ "$method" != "$dec" ] || { echo "SKIP ss: can't decode method:password" >&2; return 1; }
+    is_port "$U_PORT" || { echo "SKIP ss: bad port" >&2; return 1; }
+    load_query "$U_QUERY"; SERVER="$U_HOST"
+    plugin=$(qp "$U_QUERY" plugin)
+    if [ -n "$plugin" ]; then
+        case ";$plugin;" in
+            *';obfs=http;'*|*';obfs-local;obfs=http'*|obfs-local*obfs=http*)
+                Q_TYPE=raw; Q_HEADER=http; Q_PATH=/
+                Q_HOST=$(printf '%s' "$plugin" | tr ';' '\n' | grep '^obfs-host=' | cut -d= -f2-);;
+            *) echo "SKIP ss: plugin '${plugin%%;*}' is not supported by Xray" >&2; return 1;;
+        esac
+    fi
+    [ -z "$Q_TYPE$Q_SEC" ] || stream=",$(build_stream)"
+    printf '{"tag":%s,"protocol":"shadowsocks","settings":{"address":%s,"port":%s,"method":%s,"password":%s}%s}' \
+        "$(js "$TAG")" "$(js "$U_HOST")" "$U_PORT" "$(js "$method")" "$(js "$pass")" "$stream"
 }
 
 parse_hy2() {
-    # hysteria2://PASSWORD@HOST:PORT?params#TAG  or  hy2://...
-    # Xray config: protocol "hysteria", settings.version=2,
-    #   streamSettings.network="hysteria", hysteriaSettings.version=2, .auth=PASSWORD
-    local body="$1"
-    body="${body#hysteria2://}"; body="${body#hy2://}"
-    local tag="$(url_decode "${body##*#}")"; body="${body%%#*}"
-    local passhost="${body%%\?*}"; local params="${body#*\?}"
-    [ "$params" = "$body" ] && params=""
-    local password="${passhost%%@*}"
-    local hostport="${passhost#*@}"; local host="${hostport%%:*}"; local port="${hostport##*:}"
+    parse_url "$1"; SERVER="$U_HOST"
+    local q="$U_QUERY" ports="$U_PORT" port obfs opw psize masks="" quic=""
+    check_insecure "$q" hysteria2 || return 1
+    [ -z "$(get_param "$q" pinSHA256)" ] || { echo "SKIP hysteria2: pinSHA256 is not supported by Xray (use pcs=)" >&2; return 1; }
+    load_query "$q"
+    [ -z "$(get_param "$q" ports)" ] || ports=$(qp "$q" ports)
+    [ -z "$(get_param "$q" mport)" ] || ports=$(qp "$q" mport)
+    port=$(printf '%s' "$ports" | sed 's/[^0-9].*//')
+    is_port "$port" || { echo "SKIP hysteria2: bad port '$ports'" >&2; return 1; }
 
-    local sni=$(get_param "$params" sni)
-    local insecure=$(get_param "$params" insecure)
-    local obfs=$(get_param "$params" obfs)
-    local obfs_pw=$(url_decode "$(get_param "$params" obfs-password)")
-    local alpn=$(get_param "$params" alpn)
-
-    [ -z "$sni" ] && sni="$host"
-    [ -z "$tag" ] && tag="proxy-$IDX"
-    local jtag=$(json_escape "$tag")
-    local jpass=$(json_escape "$password")
-
-    local insecure_j="false"
-    [ "$insecure" = "1" ] && insecure_j="true"
-
-    local alpn_j=""
-    [ -n "$alpn" ] && alpn_j="\"alpn\":[\"$(echo "$alpn" | sed 's/,/","/g')\"],"
-
-    # Salamander obfuscation goes in finalmask/udpmasks (Xray v26+)
-    local obfs_j=""
-    if [ "$obfs" = "salamander" ] && [ -n "$obfs_pw" ]; then
-        obfs_j=",\"finalmask\":{\"udp\":[{\"type\":\"salamander\",\"settings\":{\"password\":\"$(json_escape "$obfs_pw")\"}}]}"
+    obfs=$(get_param "$q" obfs); opw=$(qp "$q" obfs-password)
+    case "$obfs" in
+        ''|none) ;;
+        salamander|gecko)
+            psize=""
+            [ "$obfs" != gecko ] || psize="$(get_param "$q" minPacketSize)-$(get_param "$q" maxPacketSize)"
+            masks=$(printf '{"type":"salamander","settings":{"password":%s%s}}' "$(js "$opw")" "$(opt packetSize "${psize#-}")");;
+        *) echo "SKIP hysteria2: obfs '$obfs' not supported" >&2; return 1;;
+    esac
+    case "$ports" in *[,-]*)   # port hopping must wrap the raw socket, so it goes last
+        local iv; iv=$(get_param "$q" hop-interval)
+        masks="${masks:+$masks,}$(printf '{"type":"udphop","settings":{"mode":"intervalLocal,intervalRemote","interval":%s,"remotePorts":%s}}' "${iv:-30}" "$(js "$ports")")";;
+    esac
+    local up down; up=$(qp "$q" up); down=$(qp "$q" down)
+    [ -z "$up$down" ] || quic=$(printf '"quicParams":{"congestion":"brutal"%s%s}' "$(opt brutalUp "$up")" "$(opt brutalDown "$down")")
+    local fm=""
+    if [ -n "$Q_FM" ]; then fm=",\"finalmask\":$Q_FM"
+    elif [ -n "$masks$quic" ]; then fm=",\"finalmask\":{${masks:+\"udp\":[$masks]}${masks:+${quic:+,}}$quic}"
     fi
+    printf '{"tag":%s,"protocol":"hysteria","settings":{"version":2,"address":%s,"port":%s},"streamSettings":{"network":"hysteria","hysteriaSettings":{"version":2,"auth":%s}%s%s}}' \
+        "$(js "$TAG")" "$(js "$U_HOST")" "$port" "$(js "$(url_decode "$U_USER")")" "$(tls_block "${Q_SNI:-$U_HOST}")" "$fm"
+}
 
-    printf '{"tag":"%s","protocol":"hysteria","settings":{"version":2,"address":"%s","port":%s},"streamSettings":{"network":"hysteria","hysteriaSettings":{"version":2,"auth":"%s"},"security":"tls","tlsSettings":{"serverName":"%s",%s"allowInsecure":%s}%s}}' \
-        "$jtag" "$host" "$port" "$jpass" "$sni" "$alpn_j" "$insecure_j" "$obfs_j"
+parse_socks() {
+    parse_url "$1"
+    is_port "$U_PORT" || { echo "SKIP socks: bad port" >&2; return 1; }
+    local cred="" u
+    if [ -n "$U_USER" ]; then
+        u=$(url_decode "$U_USER")
+        case "$u" in *:*) ;; *) u=$(b64d "$U_USER");; esac
+        cred=$(printf '%s%s' "$(opt user "${u%%:*}")" "$(opt pass "${u#*:}")")
+    fi
+    printf '{"tag":%s,"protocol":"socks","settings":{"address":%s,"port":%s%s}}' "$(js "$TAG")" "$(js "$U_HOST")" "$U_PORT" "$cred"
+}
+
+parse_wireguard() {
+    parse_url "$1"
+    is_port "$U_PORT" || { echo "SKIP wireguard: bad port" >&2; return 1; }
+    local q="$U_QUERY" pub addr ep res=""
+    pub=$(qp "$q" publickey); addr=$(qp "$q" address)
+    [ -n "$pub" ] && [ -n "$addr" ] || { echo "SKIP wireguard: publickey and address are required" >&2; return 1; }
+    case "$U_HOST" in *:*) ep="[$U_HOST]:$U_PORT";; *) ep="$U_HOST:$U_PORT";; esac
+    [ -z "$(get_param "$q" reserved)" ] || res=",\"reserved\":[$(qp "$q" reserved)]"
+    # noKernelTun: the container has no writable /proc/sys, so use the userspace stack
+    printf '{"tag":%s,"protocol":"wireguard","settings":{"noKernelTun":true,"secretKey":%s,"address":%s,"peers":[{"publicKey":%s,"endpoint":%s%s%s}]%s%s}}' \
+        "$(js "$TAG")" "$(js "$(url_decode "$U_USER")")" "$(jlist "$addr")" "$(js "$pub")" "$(js "$ep")" \
+        "$(opt preSharedKey "$(qp "$q" presharedkey)")" "$(optnum keepAlive "$(get_param "$q" keepalive)")" \
+        "$(optnum mtu "$(get_param "$q" mtu)")" "$res"
 }
 
 # --- Main ---
@@ -273,36 +282,54 @@ if [ -z "$PROXY_LINKS" ]; then
     exit 1
 fi
 
+mkdir -p /etc/xray
 TMPLINKS=/tmp/_links.txt
 printf '%s\n' "$PROXY_LINKS" | tr ' ' '\n' | grep -v '^$' > "$TMPLINKS"
 
 OUTBOUND_LIST=""
+TAGS=","
 IDX=0
 while IFS= read -r link; do
     [ -z "$link" ] && continue
-    OB=""
+    reset_query
+    TAG=""; TAG_FROM_LINK=""
+    case "$link" in *'#'*) TAG=$(url_decode "${link##*#}"); TAG_FROM_LINK=1;; esac
+    # vmess base64 JSON carries its name in "ps"; parse_vmess fills that in
+    case "$link" in vmess://*@*) ;; vmess://*) ;; *) [ -n "$TAG" ] || TAG="proxy-$IDX";; esac
+    [ -n "$TAG" ] || case "$link" in vmess://*@*) TAG="proxy-$IDX";; esac
+
     case "$link" in
-        vless://*)      OB=$(parse_vless "$link");;
-        vmess://*)      OB=$(parse_vmess "$link");;
-        ss://*)         OB=$(parse_ss "$link");;
-        trojan://*)     OB=$(parse_trojan "$link");;
-        hysteria2://*)  OB=$(parse_hy2 "$link");;
-        hy2://*)        OB=$(parse_hy2 "$link");;
-        *)              echo "SKIP unknown: ${link:0:40}..." >&2; continue;;
+        vless://*)                OB=$(parse_vless "$link") || continue;;
+        vmess://*)                OB=$(parse_vmess "$link") || continue;;
+        trojan://*)               OB=$(parse_trojan "$link") || continue;;
+        ss://*)                   OB=$(parse_ss "$link") || continue;;
+        hysteria2://*|hy2://*)    OB=$(parse_hy2 "$link") || continue;;
+        socks://*|socks5://*)     OB=$(parse_socks "$link") || continue;;
+        wireguard://*|wg://*)     OB=$(parse_wireguard "$link") || continue;;
+        *) echo "SKIP unsupported scheme: $(printf '%s' "$link" | cut -c1-40)..." >&2; continue;;
     esac
-    [ -z "$OB" ] && continue
-    # mux packs many client connections into one TLS connection; incompatible with vision flow and hysteria
-    if [ "${MUX:-0}" -gt 0 ] && ! echo "$OB" | grep -q -e '"flow"' -e '"protocol":"hysteria"'; then
+
+    # mux packs client connections into fewer server connections; not valid with vision, hysteria, wireguard
+    if [ "${MUX:-0}" -gt 0 ] && ! printf '%s' "$OB" | grep -q -e '"flow"' -e '"protocol":"hysteria"' -e '"protocol":"wireguard"'; then
         OB="${OB%\}},\"mux\":{\"enabled\":true,\"concurrency\":$MUX}}"
     fi
+
+    # one bad link must not take the others down: validate each outbound on its own
+    printf '{"outbounds":[%s]}' "$OB" > /tmp/_ob.json
+    if ! ERR=$(/usr/bin/xray run -test -config /tmp/_ob.json 2>&1); then
+        echo "SKIP $(printf '%s' "$link" | cut -d'?' -f1 | sed 's/:\/\/[^@]*@/:\/\/***@/'): $(printf '%s' "$ERR" | tail -1)" >&2
+        continue
+    fi
+    T=$(printf '%s' "$OB" | sed -n 's/^{"tag":"\([^"]*\)".*/\1/p')
+    case "$TAGS" in *",$T,"*) OB="{\"tag\":\"$T-$IDX\"${OB#\{\"tag\":\"$T\"}"; T="$T-$IDX";; esac
+    TAGS="$TAGS$T,"
     [ -n "$OUTBOUND_LIST" ] && OUTBOUND_LIST="$OUTBOUND_LIST,$OB" || OUTBOUND_LIST="$OB"
     IDX=$((IDX+1))
 done < "$TMPLINKS"
-rm -f "$TMPLINKS"
+rm -f "$TMPLINKS" /tmp/_ob.json
 
 [ -z "$OUTBOUND_LIST" ] && { echo "ERROR: no valid proxy links parsed" >&2; exit 1; }
 
-mkdir -p /etc/xray
 cat > "$CONFIG" <<EOCFG
 {
   "log":{"loglevel":"${LOGLEVEL:-warning}"},
