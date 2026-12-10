@@ -10,5 +10,5 @@ RUN apk add --no-cache ca-certificates iptables iptables-legacy
 COPY --from=build /out/xray /usr/bin/xray
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /usr/bin/xray /entrypoint.sh
-ENV PROXY_LINKS="" LISTEN_PORT="12345" MUX="0" CONN_IDLE="120" GOMEMLIMIT="64MiB"
+ENV PROXY_LINKS="" LISTEN_PORT="12345" MUX="0" CONN_IDLE="120" LOGLEVEL="warning" GOMEMLIMIT="64MiB"
 ENTRYPOINT ["/entrypoint.sh"]

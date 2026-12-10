@@ -313,7 +313,7 @@ rm -f "$TMPLINKS"
 mkdir -p /etc/xray
 cat > "$CONFIG" <<EOCFG
 {
-  "log":{"loglevel":"warning"},
+  "log":{"loglevel":"${LOGLEVEL:-warning}"},
   "policy":{"levels":{"0":{"connIdle":${CONN_IDLE:-120}}}},
   "inbounds":[{
     "tag":"redir","port":$PORT,"protocol":"dokodemo-door",
